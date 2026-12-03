@@ -211,7 +211,7 @@ async def status(x_app_key: str | None = Header(default=None)):
                                            "vent": _seat(hv.rr_seat_ventilation_state)}}}
             else:
                 hvac = None
-            return {
+            payload = {
                 "ok": True,
                 "version": VERSION,
                 "fetched_at": datetime.now(timezone.utc).isoformat(),
@@ -290,13 +290,31 @@ async def status(x_app_key: str | None = Header(default=None)):
                 "energy": energy,
                 "hvac": hvac,
             }
+            if _asleep_zeroed(payload["realtime"]):
+                # BYD answered, but with the asleep sentinel — the last
+                # real readings beat a fake 0% battery.
+                cached = await _last_status()
+                if cached:
+                    cached["stale"] = True
+                    return cached
+                return payload
+            await _kv(["set", KV_LAST_STATUS_KEY, json.dumps(payload)])
+            return payload
         except Exception as e:
             await _reset_client()
             if attempt == 1:
+                cached = await _last_status()
+                if cached:
+                    cached["stale"] = True
+                    return cached
                 msg = str(e)
                 code = "byd_auth_failed" if "3008" in msg or "Authentication" in type(e).__name__ else "byd_error"
                 return JSONResponse(status_code=502, content={
                     "ok": False, "error": code, "detail": msg[:200]})
+    cached = await _last_status()
+    if cached:
+        cached["stale"] = True
+        return cached
     return JSONResponse(status_code=502, content={"ok": False, "error": "byd_error"})
 
 
@@ -532,6 +550,7 @@ KV_TRIP_MERGES_KEY = "beyond:trip_merges"  # start_times Ray merged into the pre
 KV_CHARGE_PLACES_KEY = "beyond:charge_places"  # [{lat, lon, provider}] places Ray tagged
 KV_OCM_CACHE_KEY = "beyond:ocm_cache"  # {"lat,lon" (3dp): {"bucket","title"} | None}
 KV_DERIVED_KEY = "beyond:derived_cache"  # {fp, trips, sessions, soh, range, home...} (v1.11.1)
+KV_LAST_STATUS_KEY = "beyond:last_status"  # last good /api/status payload (v1.12.2)
 OCM_API_KEY = os.environ.get("OCM_API_KEY", "")  # free key: openchargemap.org
 PROVIDERS = ("home", "spklu", "voltron", "hyundai", "other")
 PROVIDER_LABELS = {"home": "Home", "spklu": "SPKLU", "voltron": "Voltron",
@@ -543,6 +562,30 @@ KV_MAX_SNAPS = 3000  # ~10 days at a 5-minute cadence
 CRON_SECRET = os.environ.get("CRON_SECRET", "")
 TARIFF_RPKWH = float(os.environ.get("TARIFF_RPKWH", "1700") or 1700)
 BATTERY_KWH = float(os.environ.get("BYD_BATTERY_KWH", "60.48") or 60.48)
+
+
+def _asleep_zeroed(rt: dict) -> bool:
+    """True when a realtime dict is BYD's asleep sentinel: battery, range
+    and odometer all 0/None. A real odometer is never 0 on this car, so
+    the triple-zero is never a real reading — serving it would show a
+    0% battery. (Seen live 2026-12-03: car asleep ~2 h -> all zeros,
+    online_state 0, while /api/status itself answered fine.)"""
+    return (rt.get("battery_pct") in (None, 0)
+            and rt.get("range_km") in (None, 0)
+            and rt.get("odometer_km") in (None, 0))
+
+
+async def _last_status() -> dict | None:
+    """The last good /api/status payload from KV, or None."""
+    res = await _kv(["get", KV_LAST_STATUS_KEY], method="GET")
+    raw = (res or {}).get("result")
+    if not raw:
+        return None
+    try:
+        d = json.loads(raw)
+        return d if isinstance(d, dict) and d.get("ok") else None
+    except Exception:
+        return None
 
 
 async def _kv(args: list[str], method: str = "POST") -> dict | None:
@@ -1153,6 +1196,10 @@ async def poll(
             # SOH estimate (distance x efficiency / SOC dropped).
             "eff_kwh100": _num(rt.recent_50km_energy_ev),
         }
+        if snap["batt_pct"] in (None, 0) and snap["odo_km"] is None:
+            # Asleep sentinel (battery + odometer zeroed) — storing it
+            # would poison trip / SOH derivation. Skip (v1.12.2).
+            return {"ok": True, "skipped": "asleep_zeroed"}
         import urllib.parse
         await _kv(["lpush", KV_SNAPS_KEY,
                    urllib.parse.quote(json.dumps(snap), safe="")])

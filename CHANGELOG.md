@@ -1,5 +1,11 @@
 # BEYONDconnect changelog
 
+## v1.12.2 — 3 Dec 2026
+
+- Fix for Ray's "Could not reach your car" report (2026-12-03 19:43 WIB). Live diagnosis: /api/status answered fine from here but took ~20 s (double BYD round trip on a stale session) and the realtime payload was BYD's asleep sentinel — battery/range/odometer all 0, online_state 0, car asleep ~2 h after a drive. On the phone, a failed/slow BYD call returned 502 → red error banner; a zeroed payload would have painted a fake 0% battery.
+- Backend: every good /api/status payload is stored in KV (`beyond:last_status`). When BYD fails after both attempts, or answers with the asleep-zeroed sentinel (`_asleep_zeroed`: battery+range+odometer all 0/None — a real odometer is never 0 on this car), the last good payload is served with `stale: true` instead of an error. /api/poll skips asleep-zeroed snapshots so they can't poison trip/SOH derivation.
+- Frontend: a stale payload renders normally with a soft "Showing last known status · updated …" note (new `.stale-note`) instead of the red banner.
+
 ## v1.12.1 — 28 Nov 2026
 
 - Live-data corrections to v1.12.0 (found in the post-push live check against Ray's car): `epb` comes back -1 (unreported — pyBYD doesn't sentinel-strip it), which the Power tile rendered as "Park brake off"; negatives now render as no claim. `warnings.pwr` reads 2 on the parked car while power_system and every other flag read 0 — meaning unconfirmed (likely a state, not a fault), so it is excluded from the Warnings tile until pinned down (still present in the API payload). Live values otherwise healthy: tyres 38.8/38.1/37.4/36.5 psi (unit 2), all tyre statuses 0, power_state 1 (off), svs + rapid_leak unreported (null).

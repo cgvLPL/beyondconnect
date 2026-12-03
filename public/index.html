@@ -308,6 +308,7 @@ input{font:inherit;background:var(--card-soft);color:var(--text);border:1px soli
 #climTemp{width:84px;height:52px;font-size:24px;font-weight:700;text-align:center;padding:6px}
 select{font:inherit;background:var(--card-soft);color:var(--text);border:1px solid var(--line);border-radius:12px;padding:10px 12px}
 .err{background:#fff1f0;color:#8f1d16;border:1px solid #f5c6c0;border-radius:14px;padding:14px;margin-top:14px}
+.stale-note{background:rgba(127,127,127,.12);color:var(--muted);border:1px solid var(--line);border-radius:14px;padding:10px 14px;margin-top:14px;font-size:13px}
 @media (prefers-color-scheme:dark){.err{background:#3a1d1b;color:#ffb4ab;border-color:#5c2b28}}
 
 /* --- Charging scene: replaces the hero card while charging (side-view photo, pulsing light bar, charger type) --- */
@@ -839,6 +840,10 @@ body.lightbg .ctlicon{color:var(--hue-ink,var(--text))}
 <div id="changelogSheet" class="sheet" hidden onclick="if(event.target===this)closeChangelog()">
   <div class="glass sheetcard">
     <div class="lrow"><span class="lbrand">What's new</span><button class="iconbtn" onclick="closeChangelog()" title="Close"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18"/></svg></button></div>
+    <h3>v1.12.2 — 3 Dec 2026</h3>
+    <ul>
+      <li>"Could not reach your car" no longer blanks the dashboard: when BYD is unreachable (or the sleeping car answers with zeros), the app now shows your last known status with an "updated" note instead of an error.</li>
+    </ul>
     <h3>v1.12.1 — 28 Nov 2026</h3>
     <ul>
       <li>Two live-data corrections to the new tiles: the park-brake line no longer claims "off" when the car doesn't report it, and the unconfirmed "pwr" flag (reads 2 on the parked car with everything else clear) is left out of the Warnings tile until its meaning is pinned down.</li>
@@ -1214,6 +1219,7 @@ async function load(manual){
     if(r.status===401){$('keybox').style.display='flex';document.body.classList.add('locked');return;}
     const d=await r.json();
     if(!d.ok){throw new Error(d.error+(d.detail?': '+d.detail:'')+(d.hint?' — '+d.hint:''));}
+    if(d.stale){$('error').innerHTML='<div class="stale-note">Showing last known status · updated '+wib(d.fetched_at)+'</div>';}
     window._last=d; render(d);
     // Cache the fresh status so the next visit can paint instantly
     // while the live BYD call (~4s) is still in flight (v1.3.20).
