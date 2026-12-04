@@ -396,19 +396,16 @@ html,body{overscroll-behavior-y:none}
 .trip-stats .v small{font-size:12px;font-weight:500;color:var(--muted)}
 td,th{padding:8px 4px;border-bottom:1px solid var(--line);text-align:left}
 th{color:var(--muted);font-weight:600;font-size:12px;text-transform:uppercase}
-/* In-page Leaflet map (replaces the OSM embed iframe, which sized itself by
+/* In-page map (replaces the OSM embed iframe, which sized itself by
    device pixels and rendered at half size on 2x / a third on 3x screens).
    OSM tiles (tile.openstreetmap.org is reachable; CARTO's CDN timed out from here).
    Dark mode inverts the tile layer with a CSS filter on the container — the pin
    gets the same filter again so it stays green. */
-.leaflet-container{background:var(--card-soft);font:inherit;z-index:0}
-.leaflet-container .leaflet-control-attribution{font-size:9px;padding:1px 5px;margin:0 8px 6px 0;background:rgb(255 255 255 / .65);color:#555}
-@media (prefers-color-scheme:dark){
-  .leaflet-container{filter:invert(.92) hue-rotate(180deg) brightness(.9) contrast(.95)}
-  .leaflet-container .car-pin{filter:invert(.92) hue-rotate(180deg) brightness(.9) contrast(.95)}
-}
-body.darkbg .leaflet-container{filter:invert(.92) hue-rotate(180deg) brightness(.9) contrast(.95)}
-body.darkbg .leaflet-container .car-pin{filter:invert(.92) hue-rotate(180deg) brightness(.9) contrast(.95)}
+.maplibregl-map{background:var(--card-soft);font:inherit;z-index:0}
+.maplibregl-ctrl-attrib{font-size:9px;padding:1px 5px;background:rgb(255 255 255 / .65);color:#555}
+.maplibregl-ctrl-attrib a{color:#555}
+/* Dark mode uses OpenFreeMap's dark vector style (mapStyleUrl in JS) —
+   no CSS invert filter anymore (v1.14.0). */
 .car-pin{background:transparent;border:0}
 .car-pin::before{content:"";display:block;width:18px;height:18px;border-radius:50%;background:#00a651;border:3px solid #fff;box-shadow:0 1px 8px rgb(0 0 0 / .5)}
 .stat{font-size:17px;font-weight:600;letter-spacing:-.01em}
@@ -587,7 +584,7 @@ body.lightbg .ctlicon{color:var(--hue-ink,var(--text))}
 .cs-badge svg{flex:none}
 .ac-round svg{display:inline-block;vertical-align:-2px;margin-right:2px}
 </style>
-<link rel="stylesheet" href="leaflet/leaflet.css">
+<link rel="stylesheet" href="maplibre/maplibre-gl.css">
 <style>
 .rategroup{margin-top:2px}
 .raterow{display:flex;align-items:center;gap:12px;padding:10px 2px;border-bottom:1px solid var(--lg-edge)}
@@ -840,6 +837,19 @@ body.lightbg .ctlicon{color:var(--hue-ink,var(--text))}
 <div id="changelogSheet" class="sheet" hidden onclick="if(event.target===this)closeChangelog()">
   <div class="glass sheetcard">
     <div class="lrow"><span class="lbrand">What's new</span><button class="iconbtn" onclick="closeChangelog()" title="Close"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18"/></svg></button></div>
+    <h3>v1.15.0 — 4 Dec 2026</h3>
+    <ul>
+      <li>Trip routes now follow the actual roads. The car's GPS snapshots are 2 minutes apart, so the route line used to cut corners in straight segments; it's now snapped to the road network (OSRM map matching, cached per trip).</li>
+      <li>The map attribution pill now starts collapsed to just the ⓘ button instead of covering the map with text.</li>
+    </ul>
+    <h3>v1.14.0 — 4 Dec 2026</h3>
+    <ul>
+      <li>Maps now run on MapLibre GL with OpenFreeMap vector styles (Positron in light mode, OpenFreeMap dark in dark mode — same as Kreta), replacing Leaflet + OSM raster tiles and the old invert-filter dark mode.</li>
+    </ul>
+    <h3>v1.13.0 — 4 Dec 2026</h3>
+    <ul>
+      <li>Charging history and trips are now kept permanently. Before, they were rebuilt from a rolling ~4-day window of car snapshots, so older sessions silently disappeared as the window moved. Sessions already lost can't be recovered, but from now on nothing falls off.</li>
+    </ul>
     <h3>v1.12.2 — 3 Dec 2026</h3>
     <ul>
       <li>"Could not reach your car" no longer blanks the dashboard: when BYD is unreachable (or the sleeping car answers with zeros), the app now shows your last known status with an "updated" note instead of an error.</li>
@@ -1098,24 +1108,33 @@ body.lightbg .ctlicon{color:var(--hue-ink,var(--text))}
     <div class="ac-setrow"><span>Duration</span><div class="seg" id="durSeg" role="group" aria-label="Climate duration"><button type="button" data-dur="10" onclick="setDur(10)">10m</button><button type="button" data-dur="15" onclick="setDur(15)">15m</button><button type="button" data-dur="20" onclick="setDur(20)">20m</button><button type="button" data-dur="25" onclick="setDur(25)">25m</button><button type="button" data-dur="30" class="on" onclick="setDur(30)">30m</button></div></div>
   </div>
 </div>
-<script src="leaflet/leaflet.js"></script>
+<script src="maplibre/maplibre-gl.js"></script>
 <script>
-// Location map: in-page Leaflet (static view; "Open in Google Maps" is the interactive route).
-// OSM tiles; dark mode inverts the layer via CSS (see .leaflet-container rules).
-let carMap=null,carMarker=null,carTiles=null;
-function mapTileUrl(){return 'https://tile.openstreetmap.org/{z}/{x}/{y}.png';}
+// Location map: MapLibre GL + OpenFreeMap vector styles (v1.14.0, the
+// same pair as Kreta) — Positron in light mode, OpenFreeMap dark in
+// dark mode. Static view; "Open in Google Maps" is the interactive route.
+let carMap=null,carMarker=null,_mapStyle=null;
+function mapDark(){return document.body.classList.contains('darkbg')||window.matchMedia('(prefers-color-scheme: dark)').matches;}
+function mapStyleUrl(){return mapDark()?'https://tiles.openfreemap.org/styles/dark':'https://tiles.openfreemap.org/styles/positron';}
+function _restyleMaps(){const u=mapStyleUrl();if(u===_mapStyle)return;_mapStyle=u;if(carMap)carMap.setStyle(u);if(detailMap)detailMap.setStyle(u);}
+function _collapseAttrib(m){try{m.getContainer().querySelectorAll('.maplibregl-ctrl-attrib').forEach(el=>el.classList.remove('maplibregl-compact-show'));}catch(e){}}
+new MutationObserver(_restyleMaps).observe(document.body,{attributes:true,attributeFilter:['class']});
+try{window.matchMedia('(prefers-color-scheme: dark)').addEventListener('change',_restyleMaps);}catch(e){}
 function showCarOnMap(lat,lon){
-  if(!window.L)return; // Leaflet failed to load: card still shows the Google Maps link + GPS time
+  if(!window.maplibregl)return; // MapLibre failed to load: card still shows the Google Maps link + GPS time
   if(!carMap){
-    carMap=L.map('mapDiv',{zoomControl:false,dragging:false,scrollWheelZoom:false,touchZoom:false,doubleClickZoom:false,boxZoom:false,keyboard:false}).setView([lat,lon],15);
+    _mapStyle=mapStyleUrl();
+    carMap=new maplibregl.Map({container:'mapDiv',style:_mapStyle,center:[lon,lat],zoom:15,interactive:false,attributionControl:{compact:true}});
     window.carMap=carMap;
-    carTiles=L.tileLayer(mapTileUrl(),{maxZoom:19,attribution:'© OpenStreetMap contributors'}).addTo(carMap);
-    carMarker=L.marker([lat,lon],{icon:L.divIcon({className:'car-pin',iconSize:[18,18],iconAnchor:[9,9]}),interactive:false}).addTo(carMap);
+    const el=document.createElement('div');el.className='car-pin';
+    carMarker=new maplibregl.Marker({element:el}).setLngLat([lon,lat]).addTo(carMap);
+    carMap.on('load',()=>_collapseAttrib(carMap));
+    carMap.on('style.load',()=>_collapseAttrib(carMap));
   }else{
-    carMap.setView([lat,lon],15);
-    carMarker.setLatLng([lat,lon]);
+    carMap.jumpTo({center:[lon,lat],zoom:15});
+    carMarker.setLngLat([lon,lat]);
   }
-  setTimeout(()=>{if(carMap)carMap.invalidateSize();},60);
+  setTimeout(()=>{if(carMap)carMap.resize();},60);
 }
 // Location name under the car name: "Home" when the car is at home
 // (within 0.5 km of the home location from /api/trips), otherwise the
@@ -1580,15 +1599,26 @@ function openTripDetail(i){
   '</div>'+
   '<div class="muted" id="mergeMsg" style="margin-top:8px"></div>';
   $('detailSheet').hidden=false;
-  // Route map (Leaflet, same tiles as the Overview map)
-  if(window.L&&(t.points||[]).length>=2){
-    const pts=t.points.map(p=>[p.lat,p.lon]);
-    detailMap=L.map('detailMap',{zoomControl:false,scrollWheelZoom:false}).fitBounds(pts,{padding:[16,16]});
-    L.tileLayer(mapTileUrl(),{maxZoom:19,attribution:'© OpenStreetMap contributors'}).addTo(detailMap);
-    L.polyline(pts,{color:'#2dd4bf',weight:3}).addTo(detailMap);
-    L.circleMarker(pts[0],{radius:6,color:'#fff',weight:2,fillColor:'#0ea5e9',fillOpacity:1}).addTo(detailMap);
-    L.circleMarker(pts[pts.length-1],{radius:6,color:'#fff',weight:2,fillColor:'#ef4444',fillOpacity:1}).addTo(detailMap);
-    setTimeout(()=>{if(detailMap)detailMap.invalidateSize();},60);
+  // Route map (MapLibre, same styles as the Overview map)
+  if(window.maplibregl&&(t.points||[]).length>=2){
+    const raw=t.points.map(p=>[p.lon,p.lat]);
+    const pts=(t.route&&t.route.length>=2)?t.route:raw; // road-matched route when the server has one (v1.15.0)
+    const bounds=pts.reduce((b,p)=>b.extend(p),new maplibregl.LngLatBounds(pts[0],pts[0]));
+    _mapStyle=mapStyleUrl();
+    detailMap=new maplibregl.Map({container:'detailMap',style:_mapStyle,bounds:bounds,fitBoundsOptions:{padding:16},attributionControl:{compact:true}});
+    detailMap.scrollZoom.disable();
+    const addRoute=()=>{
+      if(!detailMap||detailMap.getSource('route'))return;
+      detailMap.addSource('route',{type:'geojson',data:{type:'Feature',geometry:{type:'LineString',coordinates:pts}}});
+      detailMap.addLayer({id:'route-line',type:'line',source:'route',paint:{'line-color':'#2dd4bf','line-width':3}});
+      detailMap.addSource('ends',{type:'geojson',data:{type:'FeatureCollection',features:[
+        {type:'Feature',geometry:{type:'Point',coordinates:pts[0]},properties:{c:'#0ea5e9'}},
+        {type:'Feature',geometry:{type:'Point',coordinates:pts[pts.length-1]},properties:{c:'#ef4444'}}]}});
+      detailMap.addLayer({id:'route-ends',type:'circle',source:'ends',paint:{'circle-radius':6,'circle-color':['get','c'],'circle-stroke-color':'#fff','circle-stroke-width':2}});
+    };
+    detailMap.on('load',()=>{addRoute();_collapseAttrib(detailMap);});
+    detailMap.on('style.load',()=>{addRoute();_collapseAttrib(detailMap);}); // a dark-mode setStyle wipes sources — re-add
+    setTimeout(()=>{if(detailMap)detailMap.resize();},60);
   }else{
     const m=$('detailMap'); if(m)m.innerHTML='<div class="muted" style="padding:16px">No route points recorded for this trip.</div>';
   }
@@ -1921,7 +1951,7 @@ function showPage(name){
     el.classList.add(ni>pi?'enter-forward':'enter-back');
     setTimeout(()=>el.classList.remove('enter-forward','enter-back'),420);}
   if(window.moveDockThumb)moveDockThumb();
-  if(name==='overview'&&window.carMap)setTimeout(()=>window.carMap.invalidateSize(),60);
+  if(name==='overview'&&window.carMap)setTimeout(()=>window.carMap.resize(),60);
 }
 function goPage(name){
   if(!PAGES.includes(name))name='overview';

@@ -1,5 +1,19 @@
 # BEYONDconnect changelog
 
+## v1.15.0 — 4 Dec 2026
+
+- Road-matched trip routes (Ray's ask: "make so it follows the actual route instead of just straight line"). Trip GPS points come from 2-minute snapshots, so the route line cut corners. The server now snaps each trip's trace to the road network via the public OSRM demo match service (`_osrm_match`, verified live against a real 7-point trip: 113 road geometry points), caches results in KV (`beyond:route_match`, keyed by trip start_time; answered-but-unmatchable cached as null, network failures retried next derivation), and serves them as `route` on each trip — history trips backfill too. The detail map draws `route` when present, raw points otherwise. Input subsampled to 100 points (OSRM demo limit), stored geometry capped at 500.
+- Map attribution now starts collapsed to the ⓘ button (MapLibre compact mode starts expanded and only collapses on interaction, which never happens on the static car map — the full "OpenFreeMap © OpenMapTiles…" pill sat on the map; Ray asked to hide the text). Attribution remains one tap away.
+
+## v1.14.0 — 4 Dec 2026
+
+- Map provider switch (Ray's ask, style picked by him: "OpenFreeMap Positron, same as Kreta"): Leaflet + OSM raster tiles replaced by MapLibre GL (bundled locally at public/maplibre/, same build as Kreta's vendor copy) with OpenFreeMap vector styles — Positron in light mode, OpenFreeMap dark in dark mode, swapping live when the theme/background changes (body-class observer + prefers-color-scheme listener). The old CSS invert-filter dark mode is gone. Both maps migrated: Overview car map (static, green pin marker) and trip-detail route map (GeoJSON teal line + blue/red end dots, re-added after a style swap). The old public/leaflet/ files remain in the repo unused (connector can't delete; harmless).
+
+## v1.13.0 — 4 Dec 2026
+
+- Durable charging + trip history. Root cause of Ray's "why do past charging history not appear" (2026-12-04): sessions and trips were re-derived on every request from the rolling snapshot buffer (KV_MAX_SNAPS=3000 at the 2-minute poll cadence ≈ 4 days). Live check showed exactly 1 session left (2026-12-03) and trips only back to 2026-11-29 — everything older had rolled off, including the 2026-11-27 session that fed the SOH estimate (charge_sessions back to 0, SOH 93.3% from trips only). The lost sessions are unrecoverable (their snapshots were trimmed).
+- Fix: derived sessions/trips are merged into durable KV history (`beyond:history_sessions`, `beyond:history_trips`) on every derivation. Stored items older than the snapshot window persist; fresh derivation stays authoritative inside the window (trip merges, retags, in-progress sessions). The derived cache now holds the full union. Served sessions carry lat/lon so history-only sessions can be reclassified when a place is retagged, and `_session_at` falls back to history so old sessions can still be retagged. SOH/range estimates remain snapshot-window-based (they need SOC curves, not just session summaries).
+
 ## v1.12.2 — 3 Dec 2026
 
 - Fix for Ray's "Could not reach your car" report (2026-12-03 19:43 WIB). Live diagnosis: /api/status answered fine from here but took ~20 s (double BYD round trip on a stale session) and the realtime payload was BYD's asleep sentinel — battery/range/odometer all 0, online_state 0, car asleep ~2 h after a drive. On the phone, a failed/slow BYD call returned 502 → red error banner; a zeroed payload would have painted a fake 0% battery.

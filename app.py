@@ -551,6 +551,9 @@ KV_CHARGE_PLACES_KEY = "beyond:charge_places"  # [{lat, lon, provider}] places R
 KV_OCM_CACHE_KEY = "beyond:ocm_cache"  # {"lat,lon" (3dp): {"bucket","title"} | None}
 KV_DERIVED_KEY = "beyond:derived_cache"  # {fp, trips, sessions, soh, range, home...} (v1.11.1)
 KV_LAST_STATUS_KEY = "beyond:last_status"  # last good /api/status payload (v1.12.2)
+KV_HISTORY_SESSIONS_KEY = "beyond:history_sessions"  # durable charging history (v1.13.0)
+KV_HISTORY_TRIPS_KEY = "beyond:history_trips"  # durable trip history (v1.13.0)
+KV_ROUTE_MATCH_KEY = "beyond:route_match"  # {start_time: road-matched route} (v1.15.0)
 OCM_API_KEY = os.environ.get("OCM_API_KEY", "")  # free key: openchargemap.org
 PROVIDERS = ("home", "spklu", "voltron", "hyundai", "other")
 PROVIDER_LABELS = {"home": "Home", "spklu": "SPKLU", "voltron": "Voltron",
@@ -573,6 +576,74 @@ def _asleep_zeroed(rt: dict) -> bool:
     return (rt.get("battery_pct") in (None, 0)
             and rt.get("range_km") in (None, 0)
             and rt.get("odometer_km") in (None, 0))
+
+
+async def _history(key: str) -> list[dict]:
+    """Durable derived history (sessions / trips) from KV, or []."""
+    res = await _kv(["get", key], method="GET")
+    raw = (res or {}).get("result")
+    if not raw:
+        return []
+    try:
+        d = json.loads(raw)
+        return d if isinstance(d, list) else []
+    except Exception:
+        return []
+
+
+def _merge_history(stored: list[dict], fresh: list[dict],
+                   window_start: str) -> list[dict]:
+    """Sessions/trips derive from a rolling snapshot window (~4 days at
+    the 2-minute poll cadence), so anything older silently vanished
+    from history (Ray, 2026-12-04). Stored items older than the window
+    persist forever; fresh derivation stays authoritative inside the
+    window (trip merges, provider retags, in-progress sessions).
+    Newest first, matching the derivations' order."""
+    keep = [x for x in stored
+            if (x.get("start_time") or "") < window_start]
+    return sorted(keep + list(fresh),
+                  key=lambda x: x.get("start_time") or "", reverse=True)
+
+
+def _subsample(seq: list, cap: int) -> list:
+    """Evenly thin a list to at most `cap` items, keeping first + last."""
+    if len(seq) <= cap:
+        return list(seq)
+    step = (len(seq) - 1) / (cap - 1)
+    return [seq[round(i * step)] for i in range(cap)]
+
+
+async def _osrm_match(points: list[dict]) -> list | None:
+    """Snap a trip's sparse GPS trace (2-minute snapshots) to the road
+    network via the public OSRM demo server's match service, so the
+    route line follows actual roads instead of cutting corners
+    (Ray, 2026-12-04). Returns [[lon, lat], ...] or None when OSRM
+    answered but could not match. Raises on network failure so the
+    caller can retry on a later derivation instead of caching a
+    transient outage as a permanent miss. Single-user app, results
+    cached in KV — gentle on the demo server."""
+    pts = [(p["lon"], p["lat"]) for p in points
+           if _valid_gps(p.get("lat"), p.get("lon"))]
+    if len(pts) < 2:
+        return None
+    pts = _subsample(pts, 100)
+    coords = ";".join(f"{lon},{lat}" for lon, lat in pts)
+    url = (f"https://router.project-osrm.org/match/v1/driving/{coords}"
+           "?overview=full&geometries=geojson&tidy=true")
+    async with aiohttp.ClientSession(trust_env=True) as sess:
+        async with sess.get(
+                url, timeout=aiohttp.ClientTimeout(total=10)) as r:
+            if r.status != 200:
+                return None
+            d = await r.json()
+    if d.get("code") != "Ok":
+        return None
+    route: list = []
+    for m in d.get("matchings") or []:
+        route.extend((m.get("geometry") or {}).get("coordinates") or [])
+    if len(route) < 2:
+        return None
+    return _subsample(route, 500)
 
 
 async def _last_status() -> dict | None:
@@ -1397,6 +1468,7 @@ async def trips(
             "provider_source": source,
             "ocm_operator": ocm_title,
             "start_odo_km": s.get("start_odo_km"),
+            "lat": s.get("lat"), "lon": s.get("lon"),
             "place": place,
             "points": s["points"],
         })
@@ -1408,6 +1480,56 @@ async def trips(
     # Store the rate-independent derivation for the next request.
     trips_base = [{k: v for k, v in tr.items() if k != "est_cost_rp"}
                   for tr in trips]
+    # Durable history: merge this derivation into the stored history so
+    # sessions/trips survive the snapshot window rolling off (v1.13.0).
+    window_start = snaps[0].get("t", "") if snaps else "9999"
+    hist_sessions = await _history(KV_HISTORY_SESSIONS_KEY)
+    hist_trips = await _history(KV_HISTORY_TRIPS_KEY)
+    for hs in hist_sessions:
+        # A provider retag of a history-only session only updates the
+        # place tag — re-run the no-network classification so it sticks.
+        prov, src = _classify_provider(
+            hs.get("lat"), hs.get("lon"), home, places)
+        if prov:
+            hs["provider"] = prov
+            hs["provider_label"] = PROVIDER_LABELS[prov]
+            hs["provider_source"] = src
+    sessions = _merge_history(hist_sessions, sessions, window_start)
+    trips_base = _merge_history(hist_trips, trips_base, window_start)
+    # Road-matched routes (v1.15.0): fill any trip still missing one —
+    # fresh derivations and history alike — from the KV match cache or
+    # OSRM. Failures leave the raw points (straight segments) as before.
+    match_cache: dict = {}
+    res_m = await _kv(["get", KV_ROUTE_MATCH_KEY], method="GET")
+    if res_m and res_m.get("result"):
+        try:
+            parsed = json.loads(res_m["result"])
+            if isinstance(parsed, dict):
+                match_cache = parsed
+        except Exception:
+            match_cache = {}
+
+    async def _fill_route(tr):
+        key = tr.get("start_time")
+        if not key or tr.get("route"):
+            return False
+        if key in match_cache:
+            if match_cache[key]:
+                tr["route"] = match_cache[key]
+            return False
+        try:
+            route = await _osrm_match(tr.get("points") or [])
+        except Exception:
+            return False  # transient failure — retry next derivation
+        match_cache[key] = route
+        if route:
+            tr["route"] = route
+        return True
+
+    if any(await asyncio.gather(*[_fill_route(tr) for tr in trips_base])):
+        await _kv(["set", KV_ROUTE_MATCH_KEY, json.dumps(match_cache)])
+    await _kv(["set", KV_HISTORY_SESSIONS_KEY, json.dumps(sessions)])
+    await _kv(["set", KV_HISTORY_TRIPS_KEY, json.dumps(trips_base)])
     await _kv(["set", KV_DERIVED_KEY, json.dumps({
         "fp": fp, "trips": trips_base, "sessions": sessions,
         "snapshots": len(snaps),
@@ -1476,6 +1598,9 @@ async def _session_at(start_time: str) -> dict | None:
     snaps.sort(key=lambda s: s.get("t", ""))
     snaps = [_clean_snap(s) for s in snaps]
     for s in _charging_sessions(snaps):
+        if s.get("start_time") == start_time:
+            return s
+    for s in await _history(KV_HISTORY_SESSIONS_KEY):
         if s.get("start_time") == start_time:
             return s
     return None
