@@ -942,6 +942,13 @@ def _derive_trips(snaps: list[dict], tariff: float, batt_kwh: float,
                              datetime.fromisoformat(first["t"])).total_seconds() / 60)
         except Exception:
             dur_min = None
+        # The car's own measured efficiency over this trip (independent
+        # meter reading, unlike eff_kwh100 below which is derived from
+        # the nominal pack). Stored so the battery-health estimate can
+        # keep using this trip after its snapshots age out (v1.16.0).
+        car_effs = [s.get("eff_kwh100") for s in snaps
+                    if first["t"] <= s.get("t", "") <= last["t"]
+                    and s.get("eff_kwh100")]
         out.append({
             "start_time": first["t"], "end_time": last["t"],
             "start_odo_km": first["odo_km"], "end_odo_km": last["odo_km"],
@@ -955,6 +962,8 @@ def _derive_trips(snaps: list[dict], tariff: float, batt_kwh: float,
             "energy_kwh": energy,
             "eff_kwh100": round(energy / dist * 100, 1)
             if energy is not None and dist > 0 else None,
+            "car_eff_kwh100": (sum(car_effs) / len(car_effs))
+            if car_effs else None,
             "est_cost_rp": round(energy * tariff) if energy is not None else None,
             "start_lat": first.get("lat"), "start_lon": first.get("lon"),
             "end_lat": last.get("lat"), "end_lon": last.get("lon"),
@@ -1111,6 +1120,49 @@ def _capacity_estimates(snaps: list[dict], trips: list[dict]) -> list:
         if not effs:
             continue
         eff = sum(effs) / len(effs)
+        cap = t["distance_km"] * eff / 100 / (drop / 100)
+        if 30 <= cap <= 60:
+            estimates.append((cap, drop, "trip"))
+    return estimates
+
+
+def _capacity_estimates_from_history(sessions: list[dict],
+                                     trips: list[dict]) -> list:
+    """The same capacity estimates as _capacity_estimates, computed
+    from the durable history dicts instead of the rolling snapshot
+    window (v1.16.0), so battery health and range stop drifting as
+    old charges/trips age out of the ~4-day buffer.
+
+    Charge-side reads the stored capacity_kwh/dsoc/n_points (carried
+    into history since v1.16.0; recomputed from energy + SOC span for
+    sessions stored before that). Trip-side needs the car's own
+    measured efficiency, stored per trip as car_eff_kwh100 since
+    v1.16.0 — older trips without it are skipped, exactly as they
+    were once their snapshots aged out. Same filters and sane band
+    as _capacity_estimates."""
+    estimates = []  # (capacity_kwh, weight, kind)
+    for s in sessions:
+        cap = s.get("capacity_kwh")
+        dsoc = s.get("dsoc")
+        npts = s.get("n_points")
+        if cap is None or dsoc is None or npts is None:
+            dsoc = (s.get("end_batt_pct") or 0) \
+                - (s.get("start_batt_pct") or 0)
+            npts = len(s.get("points") or [])
+            energy = s.get("energy_kwh") or 0
+            cap = energy / (dsoc / 100) if dsoc > 0 else None
+            if cap is not None and not (30 <= cap <= 60):
+                cap = None
+        if npts >= 4 and dsoc >= 10 and cap is not None:
+            estimates.append((cap, dsoc, "charge"))
+    for t in trips:
+        drop = (t.get("start_batt_pct") or 0) \
+            - (t.get("end_batt_pct") or 0)
+        if drop < 5 or (t.get("distance_km") or 0) < 5:
+            continue
+        eff = t.get("car_eff_kwh100")
+        if not eff:
+            continue
         cap = t["distance_km"] * eff / 100 / (drop / 100)
         if 30 <= cap <= 60:
             estimates.append((cap, drop, "trip"))
@@ -1286,9 +1338,11 @@ def _derived_fingerprint(snap_count, newest_raw, home_raw, merges_raw,
                          places_raw) -> str:
     """Fingerprint of everything the derived trips/sessions/SOH/range
     depend on (except the per-request rates). Any new snapshot, home
-    change, trip merge, place tag, or OCM-key change flips it."""
+    change, trip merge, place tag, or OCM-key change flips it.
+    VERSION is included so a deploy that changes derivation
+    semantics busts the cached payload once."""
     h = hashlib.sha1()
-    for part in (str(snap_count), newest_raw or "", home_raw or "",
+    for part in (VERSION, str(snap_count), newest_raw or "", home_raw or "",
                  merges_raw or "", places_raw or "",
                  "ocm" if OCM_API_KEY else "noocm"):
         h.update(part.encode())
@@ -1471,12 +1525,15 @@ async def trips(
             "lat": s.get("lat"), "lon": s.get("lon"),
             "place": place,
             "points": s["points"],
+            # Carried into durable history so the battery-health
+            # estimate can use this session after its snapshots age
+            # out (v1.16.0).
+            "capacity_kwh": s.get("capacity_kwh"),
+            "dsoc": s.get("dsoc"),
+            "n_points": s.get("n_points"),
         })
     if ocm_dirty:
         await _kv(["set", KV_OCM_CACHE_KEY, json.dumps(ocm_cache)])
-    estimates = _capacity_estimates(snaps, trips)
-    soh = _estimate_soh(snaps, trips, BATTERY_KWH, estimates)
-    rng = _estimate_range(snaps, trips, BATTERY_KWH, estimates)
     # Store the rate-independent derivation for the next request.
     trips_base = [{k: v for k, v in tr.items() if k != "est_cost_rp"}
                   for tr in trips]
@@ -1496,6 +1553,13 @@ async def trips(
             hs["provider_source"] = src
     sessions = _merge_history(hist_sessions, sessions, window_start)
     trips_base = _merge_history(hist_trips, trips_base, window_start)
+    # Battery health + range capacity read the durable history
+    # (v1.16.0) so the estimates stop drifting as the snapshot window
+    # rolls off. _estimate_range still takes the latest efficiency
+    # and battery % from the snapshots themselves.
+    estimates = _capacity_estimates_from_history(sessions, trips_base)
+    soh = _estimate_soh(snaps, trips_base, BATTERY_KWH, estimates)
+    rng = _estimate_range(snaps, trips_base, BATTERY_KWH, estimates)
     # Road-matched routes (v1.15.0): fill any trip still missing one —
     # fresh derivations and history alike — from the KV match cache or
     # OSRM. Failures leave the raw points (straight segments) as before.
