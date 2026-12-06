@@ -822,7 +822,7 @@ body.lightbg .ctlicon{color:var(--hue-ink,var(--text))}
   <div class="tile"><div class="k">Warnings</div><div class="v" id="bWarnVal">—</div><div class="s" id="bWarnSub"></div></div>
   <div class="tile wide"><div class="k">Vehicle</div><div class="spec" id="bId"></div></div>
 </div>
-<div class="muted" style="font-size:13px;margin-top:8px">Estimated from charging sessions of 10%+ (power × time ÷ charge gained) and trips that use 5%+ of the battery (distance × efficiency ÷ charge used). It appears as soon as one qualifies and firms up as more history lands.</div>
+<div class="muted" style="font-size:13px;margin-top:8px">Blended from charging sessions of 10%+ (power × time ÷ charge gained) and trips that use 5%+ (distance × efficiency ÷ charge used). Bigger charges and trips weigh more, so the number firms up and stays steady as more history lands. Capped at the rated pack size.</div>
 </div>
 </div>
 </div>
@@ -838,6 +838,10 @@ body.lightbg .ctlicon{color:var(--hue-ink,var(--text))}
 <div id="changelogSheet" class="sheet" hidden onclick="if(event.target===this)closeChangelog()">
   <div class="glass sheetcard">
     <div class="lrow"><span class="lbrand">What's new</span><button class="iconbtn" onclick="closeChangelog()" title="Close"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18"/></svg></button></div>
+    <h3>v1.17.2 — 6 Dec 2026</h3>
+    <ul>
+      <li>Battery health and range now blend your charging history with your trips, weighted by how big each charge or trip was — so the health % stops jumping around as small trips land. Capped at the rated pack size, so it never reads over 100%.</li>
+    </ul>
     <h3>v1.17.1 — 5 Dec 2026</h3>
     <ul>
       <li>Took the WebGL glass layer back out: on iPhone it sat misaligned on the cards, with a hard seam and rainbow fringes. The cards are back to the frosted glass you had before — same look as v1.15.0.</li>

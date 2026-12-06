@@ -1042,7 +1042,7 @@ def _charging_sessions(snaps: list[dict]) -> list[dict]:
             "peak_power_kw": round(peak, 1) if peak is not None else None,
             "n_points": len(run),
             "dsoc": dsoc,
-            "capacity_kwh": cap if 30 <= cap <= 60 else None,
+            "capacity_kwh": cap if 30 <= cap <= 70 else None,
             "start_odo_km": first.get("odo_km"),
             "lat": first.get("lat"), "lon": first.get("lon"),
             "points": [{"t": s.get("t"), "power_kw": s.get("power_kw"),
@@ -1095,20 +1095,32 @@ def _capacity_estimates(snaps: list[dict], trips: list[dict]) -> list:
     """Implied full usable capacity (kWh) from history, as a list of
     (capacity_kwh, weight, kind) — shared by the SOH and range estimates.
 
-    Derived two ways, both implying the full usable capacity:
-    - Charging sessions: integrate charge power over time (trapezoid rule
-      on the 5-minute snapshots) and divide by the SOC gained.
-    - Trips: distance x the car's own measured efficiency (kWh/100 km,
-      stored per snapshot) divided by the SOC dropped.
-    Only sessions with >= 10 points of SOC change (>= 5 for trips) and an
-    implied capacity in a sane 30-60 kWh band count.
+    Charge and trip estimates are pooled into one blend (Ray's call,
+    v1.17.2), and the dSOC^2 averaging does the steadying: a charge
+    session's energy is measured directly (charge power integrated
+    over time) divided by the SOC gained, and charge swings are
+    typically far bigger than trip drops, so charges dominate the
+    average naturally while trips still nudge it. Trip estimates
+    (distance x the car's own measured efficiency / SOC dropped)
+    measure energy OUT of the battery, so they bracket the
+    charge-side reading from below. Only sessions with >= 10 points
+    of SOC change (>= 5 for trips) and an implied capacity in a sane
+    30-70 kWh band count. (The upper bound sits above the 60.48 nominal on
+    purpose: the car's charge-power reading includes charging
+    losses, so a healthy pack's implied capacity reads a few % over
+    nominal — Ray's real sessions implied 60.1 and 65.2 kWh. The
+    averaged capacity is capped at the nominal pack in the SOH and
+    range consumers, so health never reads over 100%.) Weight = |dSOC| (the averaging squares it: the
+    whole-% SOC readings make each estimate's error ~1/dSOC, so
+    inverse-variance weighting is dSOC^2).
     """
-    estimates = []  # (capacity_kwh, weight, kind)
+    charge_est = []  # (capacity_kwh, weight, kind)
+    trip_est = []
     # --- charging sessions: the strict subset of _charging_sessions ---
     for s in _charging_sessions(snaps):
         if (s["n_points"] >= 4 and s["dsoc"] >= 10
                 and s["capacity_kwh"] is not None):
-            estimates.append((s["capacity_kwh"], s["dsoc"], "charge"))
+            charge_est.append((s["capacity_kwh"], s["dsoc"], "charge"))
     # --- trips: distance x measured efficiency / SOC dropped ---
     for t in trips:
         drop = (t.get("start_batt_pct") or 0) - (t.get("end_batt_pct") or 0)
@@ -1121,9 +1133,9 @@ def _capacity_estimates(snaps: list[dict], trips: list[dict]) -> list:
             continue
         eff = sum(effs) / len(effs)
         cap = t["distance_km"] * eff / 100 / (drop / 100)
-        if 30 <= cap <= 60:
-            estimates.append((cap, drop, "trip"))
-    return estimates
+        if 30 <= cap <= 70:
+            trip_est.append((cap, drop, "trip"))
+    return charge_est + trip_est
 
 
 def _capacity_estimates_from_history(sessions: list[dict],
@@ -1139,8 +1151,10 @@ def _capacity_estimates_from_history(sessions: list[dict],
     measured efficiency, stored per trip as car_eff_kwh100 since
     v1.16.0 — older trips without it are skipped, exactly as they
     were once their snapshots aged out. Same filters and sane band
-    as _capacity_estimates."""
-    estimates = []  # (capacity_kwh, weight, kind)
+    as _capacity_estimates, and the same blend (v1.17.2): charge and
+    trip estimates pooled, dSOC^2-weighted in the consumers."""
+    charge_est = []  # (capacity_kwh, weight, kind)
+    trip_est = []
     for s in sessions:
         cap = s.get("capacity_kwh")
         dsoc = s.get("dsoc")
@@ -1151,10 +1165,15 @@ def _capacity_estimates_from_history(sessions: list[dict],
             npts = len(s.get("points") or [])
             energy = s.get("energy_kwh") or 0
             cap = energy / (dsoc / 100) if dsoc > 0 else None
-            if cap is not None and not (30 <= cap <= 60):
+            if cap is not None and not (30 <= cap <= 70):
                 cap = None
+        # Band-check the stored capacity too: _charging_sessions only
+        # stores in-band values, but a stored 75 should never poison
+        # the blend if the data is ever hand-edited or buggy.
+        if cap is not None and not (30 <= cap <= 70):
+            cap = None
         if npts >= 4 and dsoc >= 10 and cap is not None:
-            estimates.append((cap, dsoc, "charge"))
+            charge_est.append((cap, dsoc, "charge"))
     for t in trips:
         drop = (t.get("start_batt_pct") or 0) \
             - (t.get("end_batt_pct") or 0)
@@ -1164,22 +1183,30 @@ def _capacity_estimates_from_history(sessions: list[dict],
         if not eff:
             continue
         cap = t["distance_km"] * eff / 100 / (drop / 100)
-        if 30 <= cap <= 60:
-            estimates.append((cap, drop, "trip"))
-    return estimates
+        if 30 <= cap <= 70:
+            trip_est.append((cap, drop, "trip"))
+    return charge_est + trip_est
 
 
 def _estimate_soh(snaps: list[dict], trips: list[dict],
                   batt_kwh: float, estimates=None) -> dict | None:
     """Battery state-of-health from history: the implied capacity (see
-    _capacity_estimates) averaged weighted by |dSOC|, vs the nominal pack.
-    Returns None when there is no usable history yet."""
+    _capacity_estimates) averaged with dSOC^2 weights (each estimate's
+    error comes mostly from the whole-% SOC readings, so it shrinks
+    as 1/dSOC — inverse-variance weighting is dSOC^2, v1.17.2),
+    vs the nominal pack. Returns None when there is no usable
+    history yet."""
     if estimates is None:
         estimates = _capacity_estimates(snaps, trips)
     if not estimates:
         return None
-    wsum = sum(w for _, w, _ in estimates)
-    cap_avg = sum(c * w for c, w, _ in estimates) / wsum
+    wsum = sum(w * w for _, w, _ in estimates)
+    # Capped at the nominal pack: the charge-power reading includes
+    # charging losses, so a healthy pack's implied capacity reads a
+    # few % over nominal (Ray's sessions: 60.1 / 65.2 kWh) — health
+    # over 100% would read as a bug. The raw estimates stay in the
+    # list; only the averaged capacity used for display is capped.
+    cap_avg = min(sum(c * w * w for c, w, _ in estimates) / wsum, batt_kwh)
     return {
         "soh_pct": round(100 * cap_avg / batt_kwh, 1),
         "capacity_kwh": round(cap_avg, 1),
@@ -1202,8 +1229,11 @@ def _estimate_range(snaps: list[dict], trips: list[dict],
     if estimates is None:
         estimates = _capacity_estimates(snaps, trips)
     if estimates:
-        wsum = sum(w for _, w, _ in estimates)
-        cap = sum(c * w for c, w, _ in estimates) / wsum
+        # Same dSOC^2 weighting as _estimate_soh so the range and the
+        # health number always rest on the identical capacity, capped
+        # at the nominal pack the same way.
+        wsum = sum(w * w for _, w, _ in estimates)
+        cap = min(sum(c * w * w for c, w, _ in estimates) / wsum, batt_kwh)
         cap_source = "history"
     else:
         cap = batt_kwh
