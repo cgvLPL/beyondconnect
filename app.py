@@ -565,6 +565,15 @@ KV_MAX_SNAPS = 3000  # ~10 days at a 5-minute cadence
 CRON_SECRET = os.environ.get("CRON_SECRET", "")
 TARIFF_RPKWH = float(os.environ.get("TARIFF_RPKWH", "1700") or 1700)
 BATTERY_KWH = float(os.environ.get("BYD_BATTERY_KWH", "60.48") or 60.48)
+# Home AC charging efficiency (battery kWh per grid kWh). Measured
+# 2026-12-06: Ray's PLN Mobile grid-side reading for the 2026-12-05
+# home session was ~34 kWh vs 30.64 kWh integrated from the car's
+# charge_power (90.1%) — proving charge_power is battery-side, so
+# session energy is already loss-free and only COSTS need the
+# correction: he pays for grid kWh, so home sessions bill on
+# energy / HOME_CHARGE_EFF. Public DC is left alone (the operator
+# meters the DC energy delivered; cable loss is negligible).
+HOME_CHARGE_EFF = 0.90
 
 
 def _asleep_zeroed(rt: dict) -> bool:
@@ -1393,12 +1402,23 @@ def _apply_trip_costs(trips: list[dict], tariff: float) -> list[dict]:
 
 def _apply_session_costs(sessions: list[dict], rates: dict) -> list[dict]:
     """Session costs at the request's per-provider AC/DC rates + fees
-    (cached sessions carry none)."""
+    (cached sessions carry none).
+
+    Home sessions bill on GRID energy (battery energy /
+    HOME_CHARGE_EFF): the car's charge_power is battery-side, but
+    the electricity bill is for what the wallbox drew. The billed
+    figure rides along as grid_kwh so the UI can show both.
+    energy_kwh stays battery-side (the capacity math depends on it).
+    """
     out = []
     for s in sessions:
         s = dict(s)
         pr = rates[s["provider"]]
-        cost, rate, fee = _session_cost(s["energy_kwh"], s["charge_type"],
+        billed = s["energy_kwh"]
+        if s["provider"] == "home":
+            billed = s["energy_kwh"] / HOME_CHARGE_EFF
+            s["grid_kwh"] = round(billed, 2)
+        cost, rate, fee = _session_cost(billed, s["charge_type"],
                                         pr["ac"], pr["dc"], pr["fee"])
         s["est_cost_rp"], s["rate_rp"], s["fee_rp"] = cost, rate, fee
         out.append(s)

@@ -838,6 +838,10 @@ body.lightbg .ctlicon{color:var(--hue-ink,var(--text))}
 <div id="changelogSheet" class="sheet" hidden onclick="if(event.target===this)closeChangelog()">
   <div class="glass sheetcard">
     <div class="lrow"><span class="lbrand">What's new</span><button class="iconbtn" onclick="closeChangelog()" title="Close"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18"/></svg></button></div>
+    <h3>v1.17.3 — 6 Dec 2026</h3>
+    <ul>
+      <li>Home charging costs now count the electricity you actually pay for — grid energy including the ~10% charging loss measured at your wallbox — instead of just what landed in the battery. The charge detail shows both numbers.</li>
+    </ul>
     <h3>v1.17.2 — 6 Dec 2026</h3>
     <ul>
       <li>Battery health and range now blend your charging history with your trips, weighted by how big each charge or trip was — so the health % stops jumping around as small trips land. Capped at the rated pack size, so it never reads over 100%.</li>
@@ -1549,7 +1553,7 @@ function openChargeDetail(i){
   '<button class="iconbtn" onclick="closeDetail()" title="Close"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18"/></svg></button></div>'+
   '<div class="dgrid">'+
   '<div class="tile"><div class="k">Added to battery</div><div class="v">'+fmt(s.energy_kwh,2)+' <small>kWh</small></div></div>'+
-  '<div class="tile"><div class="k">Total cost</div><div class="v">'+(s.est_cost_rp!=null?'Rp '+s.est_cost_rp.toLocaleString('id-ID'):'–')+'</div><div class="s">'+(s.fee_rp?'incl. Rp '+s.fee_rp.toLocaleString('id-ID')+' fee':'Estimated')+'</div></div>'+
+  '<div class="tile"><div class="k">Total cost</div><div class="v">'+(s.est_cost_rp!=null?'Rp '+s.est_cost_rp.toLocaleString('id-ID'):'–')+'</div><div class="s">'+(s.grid_kwh!=null?'incl. charging loss · '+fmt(s.grid_kwh,1)+' kWh from grid':(s.fee_rp?'incl. Rp '+s.fee_rp.toLocaleString('id-ID')+' fee':'Estimated'))+'</div></div>'+
   '</div>'+
   '<div class="provcard"><div class="provhead">'+
   '<span class="rdisc" style="background:'+PROVIDER_COLORS[s.provider||'other']+'">'+BOLT+'</span>'+
